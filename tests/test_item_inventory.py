@@ -1,11 +1,16 @@
-import traceback
-import base64
 import json
 import os
+import traceback
 from collections import Counter
+from pathlib import Path
 from uuid import uuid4
 
-from pages.item_inventory_page import ItemInventoryPage, happy
+from PIL import Image
+
+from pages.item_inventory_page import (
+    ItemInventoryPage,
+    happy,
+)
 
 
 def test_item_inventory_lifecycle(driver):
@@ -38,12 +43,10 @@ def test_item_inventory_lifecycle(driver):
                 else "X" * size
             )
 
-            actual = page.fill(key, value)
-
             page.check(
                 f"{key} / input length {size}",
                 value[:maximum],
-                actual,
+                page.fill(key, value),
             )
 
         page.fill(key, old)
@@ -63,11 +66,10 @@ def test_item_inventory_lifecycle(driver):
     def snapshot_status(value):
         page.status(value)
         rows = page.all_rows()
-        total = page.wait_grid()["TotalRecords"]
 
         page.check(
             f"Filter {value or 'Both'} / rows vs pagination",
-            total,
+            page.wait_grid()["TotalRecords"],
             len(rows),
         )
 
@@ -76,20 +78,47 @@ def test_item_inventory_lifecycle(driver):
     def presence(value, expected):
         rows = snapshot_status(value)
 
-        actual = sum(
-            row["reference"] == reference
-            for row in rows
-        )
-
         page.check(
             f"Filter {value or 'Both'} / own record",
             expected,
-            actual,
+            sum(
+                row["reference"] == reference
+                for row in rows
+            ),
         )
 
         return rows
 
     try:
+        photo = Path(
+            os.environ.get(
+                "INVENTORY_TEST_PHOTO",
+                str(
+                    happy.ROOT
+                    / "test_data"
+                    / "rig_photo_converted.jpg"
+                ),
+            )
+        ).resolve()
+
+        assert photo.is_file(), (
+            f"Rig photograph missing: {photo}"
+        )
+
+        with Image.open(photo) as image:
+            image.verify()
+
+        with Image.open(photo) as image:
+            assert (
+                image.width >= 100
+                and image.height >= 100
+            ), (
+                "Use a clear photograph at least "
+                f"100x100: {image.size}"
+            )
+
+        page.test_photo = photo
+
         login = happy.LoginPage(driver)
         login.open()
         login.login(
@@ -98,7 +127,6 @@ def test_item_inventory_lifecycle(driver):
         )
 
         page.open_inventory()
-
         baseline = snapshot_status("")
 
         assert not any(
@@ -134,11 +162,11 @@ def test_item_inventory_lifecycle(driver):
             page.check(
                 f"{key} / required attribute",
                 True,
-                page.field(key).get_dom_attribute("required")
-                is not None,
+                page.field(key).get_dom_attribute(
+                    "required"
+                ) is not None,
             )
 
-        # Complete required fields progressively.
         page.select("item_type", "LED Floodlight")
 
         page.check(
@@ -148,6 +176,7 @@ def test_item_inventory_lifecycle(driver):
         )
 
         page.first_option("zone")
+
         page.check(
             "Missing area/level/reference/control / Save",
             False,
@@ -155,6 +184,7 @@ def test_item_inventory_lifecycle(driver):
         )
 
         page.first_option("area")
+
         page.check(
             "Missing level/reference/control / Save",
             False,
@@ -180,60 +210,58 @@ def test_item_inventory_lifecycle(driver):
         )
 
         page.fill("reference", "   ")
+
         page.check(
             "Whitespace Reference / Save",
             False,
             page.enabled(),
         )
+
         page.fill("reference", reference)
 
-        for key, expected in (
-            (
-                "condition",
-                ["Pass", "Fail", "Acceptable", "Need Attention"],
-            ),
-            (
-                "control",
-                [
-                    "1 Day",
-                    "7 Days",
-                    "30 Days",
-                    "60 Days",
-                    "90 Days",
-                    "180 Days",
-                    "365 Days",
-                ],
-            ),
-            (
-                "height_unit",
-                [
-                    "Millimeter (mm)",
-                    "Inch (in)",
-                    "Centimeter (cm)",
-                    "Foot (ft)",
-                    "Meter (m)",
-                ],
-            ),
-            (
-                "weight_unit",
-                [
-                    "Milligram (mg)",
-                    "Ounce (oz)",
-                    "Gram (g)",
-                    "Pound (lb)",
-                    "Kilogram (kg)",
-                    "Ton (t)",
-                ],
-            ),
-        ):
+        option_sets = {
+            "condition": [
+                "Pass",
+                "Fail",
+                "Acceptable",
+                "Need Attention",
+            ],
+            "control": [
+                "1 Day",
+                "7 Days",
+                "30 Days",
+                "60 Days",
+                "90 Days",
+                "180 Days",
+                "365 Days",
+            ],
+            "height_unit": [
+                "Millimeter (mm)",
+                "Inch (in)",
+                "Centimeter (cm)",
+                "Foot (ft)",
+                "Meter (m)",
+            ],
+            "weight_unit": [
+                "Milligram (mg)",
+                "Ounce (oz)",
+                "Gram (g)",
+                "Pound (lb)",
+                "Kilogram (kg)",
+                "Ton (t)",
+            ],
+        }
+
+        for key, options in option_sets.items():
             page.check(
                 f"{key} / options",
-                expected,
+                options,
                 page.options(key),
             )
 
-            for value in expected:
+            for value in options:
                 page.select(key, value)
+
                 page.check(
                     f"{key} / select {value}",
                     value,
@@ -251,7 +279,9 @@ def test_item_inventory_lifecycle(driver):
             page.check(
                 f"{key} / maxlength",
                 "50",
-                page.field(key).get_dom_attribute("maxlength"),
+                page.field(key).get_dom_attribute(
+                    "maxlength"
+                ),
             )
             boundary(key, 50)
 
@@ -259,7 +289,9 @@ def test_item_inventory_lifecycle(driver):
             page.check(
                 f"{key} / maxlength",
                 "6",
-                page.field(key).get_dom_attribute("maxlength"),
+                page.field(key).get_dom_attribute(
+                    "maxlength"
+                ),
             )
 
             for value, valid in (
@@ -292,10 +324,9 @@ def test_item_inventory_lifecycle(driver):
                     page.enabled(),
                 )
 
-            # Supplied pattern allows signed numbers.
-            # Business validity is not assumed.
             for value in ("-1", "+1"):
                 page.fill(key, value)
+
                 print(
                     f"Observed {key}={value!r}: "
                     f"Save enabled={page.enabled()}"
@@ -308,6 +339,7 @@ def test_item_inventory_lifecycle(driver):
 
         if len(zones) > 1:
             current_zone = page.selected("zone")
+
             other_zone = next(
                 value
                 for value in zones
@@ -332,8 +364,8 @@ def test_item_inventory_lifecycle(driver):
                 page.enabled(),
             )
 
-            page.first_option("area")
-            page.first_option("level")
+            page.ensure_location()
+
         else:
             blocked.append(
                 "Zone-change reset: second Zone unavailable"
@@ -364,7 +396,8 @@ def test_item_inventory_lifecycle(driver):
                 page.enabled(),
             )
 
-            page.first_option("level")
+            page.ensure_location()
+
         else:
             blocked.append(
                 "Area-change reset: second Area unavailable"
@@ -372,6 +405,7 @@ def test_item_inventory_lifecycle(driver):
 
         if page.options("standard"):
             page.first_option("standard")
+
         else:
             blocked.append(
                 "Standard persistence: selected Item Type "
@@ -388,11 +422,17 @@ def test_item_inventory_lifecycle(driver):
 
         page.tab(True)
 
-        for key in ("primary", "secondary", "safety"):
+        for key in (
+            "primary",
+            "secondary",
+            "safety",
+        ):
             page.check(
                 f"{key} / maxlength",
                 "2000",
-                page.field(key).get_dom_attribute("maxlength"),
+                page.field(key).get_dom_attribute(
+                    "maxlength"
+                ),
             )
 
             boundary(key, 2000)
@@ -415,15 +455,6 @@ def test_item_inventory_lifecycle(driver):
         page.fill("drawing", f"Drawing_{token}")
         page.fill("serial", f"Serial_{token}")
 
-        # Generate a valid small PNG automatically.
-        photo = page.report / "test_photo.png"
-        photo.write_bytes(
-            base64.b64decode(
-                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC"
-                "AAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII="
-            )
-        )
-
         page.upload(photo)
 
         page.check(
@@ -433,6 +464,20 @@ def test_item_inventory_lifecycle(driver):
         )
 
         expected = page.details()
+
+        for key in (*page.INPUTS, *page.SELECTS):
+            if (
+                key == "standard"
+                and not page.options("standard")
+            ):
+                continue
+
+            page.check(
+                "Add / field populated / " + key,
+                True,
+                bool(expected[key].strip()),
+            )
+
         page.save()
         page.claim(reference)
 
@@ -457,6 +502,14 @@ def test_item_inventory_lifecycle(driver):
             expected,
         )
 
+        page.show_grid()
+        page.verify_exports(
+            reference,
+            expected,
+            "created",
+        )
+
+        page.edit(reference)
         page.image_delete(False)
 
         page.check(
@@ -476,19 +529,51 @@ def test_item_inventory_lifecycle(driver):
             expected,
         )
 
-        # Update the owned record.
         page.select("item_type", "1 X Padaye")
 
         if page.options("standard"):
             page.first_option("standard")
 
-        page.fill("drawing", f"EditedDrawing_{token}")
-        page.fill("serial", f"EditedSerial_{token}")
+        other_zones = [
+            zone
+            for zone in page.options("zone")
+            if zone != page.selected("zone")
+        ]
+
+        if other_zones:
+            page.select("zone", other_zones[0])
+            page.ensure_location()
+            if page.selected("zone") == expected["zone"]:
+                blocked.append(
+                    "Edit location change: no alternative complete Zone/Area/Level hierarchy available"
+                )
+
+        else:
+            blocked.append(
+                "Edit location change: "
+                "no alternative Zone available"
+            )
+
+        page.fill(
+            "drawing",
+            f"EditedDrawing_{token}",
+        )
+        page.fill(
+            "serial",
+            f"EditedSerial_{token}",
+        )
+
         page.fill("height", "23")
         page.fill("weight", "32")
 
-        page.select("height_unit", "Millimeter (mm)")
-        page.select("weight_unit", "Ounce (oz)")
+        page.select(
+            "height_unit",
+            "Millimeter (mm)",
+        )
+        page.select(
+            "weight_unit",
+            "Ounce (oz)",
+        )
         page.select("condition", "Acceptable")
         page.select("control", "30 Days")
 
@@ -498,7 +583,11 @@ def test_item_inventory_lifecycle(driver):
         page.upload(photo)
         page.tab(True)
 
-        for key in ("primary", "secondary", "safety"):
+        for key in (
+            "primary",
+            "secondary",
+            "safety",
+        ):
             page.fill(
                 key,
                 f"Edited {key} {token}\n"
@@ -516,7 +605,15 @@ def test_item_inventory_lifecycle(driver):
             expected,
         )
 
-        # Rename only this run's owned record.
+        page.show_grid()
+        page.verify_exports(
+            reference,
+            expected,
+            "edited",
+        )
+
+        page.edit(reference)
+
         renamed = f"Auto_Item_Edited_{token}"
 
         assert not any(
@@ -550,7 +647,6 @@ def test_item_inventory_lifecycle(driver):
             expected,
         )
 
-        # Leave form without saving.
         page.fill("drawing", "UNSAVED_CHANGE")
         page.checked("dynamic", True)
 
@@ -566,6 +662,40 @@ def test_item_inventory_lifecycle(driver):
         )
 
         page.show_grid()
+
+        page.phase(
+            "Notes lifecycle",
+            lambda: page.verify_notes(reference),
+        )
+
+        if not page.recover_grid():
+            raise AssertionError(
+                "Cannot safely return to inventory "
+                "after Notes checks"
+            )
+
+        page.phase(
+            "Filter combinations",
+            lambda: page.verify_filters(reference),
+        )
+
+        if not page.recover_grid():
+            raise AssertionError(
+                "Cannot safely return to inventory "
+                "after filters"
+            )
+
+        if page.owned_notes:
+            page.phase(
+                "Owned Notes cleanup",
+                lambda: page.remove_owned_notes(reference),
+            )
+
+        if not page.recover_grid():
+            raise AssertionError(
+                "Cannot safely return to inventory "
+                "before item delete"
+            )
 
         page.delete(reference, False)
         presence("Client Added", 1)
@@ -593,45 +723,37 @@ def test_item_inventory_lifecycle(driver):
         )
 
     except Exception as error:
-        page.check(
-            "Lifecycle completed",
-            True,
-            False,
-        )
-
-        (page.report / "execution_error.txt").write_text(
-            traceback.format_exc(),
-            encoding="utf-8",
-        )
-
-        driver.save_screenshot(
-            str(page.report / "last_screen.png")
-        )
+        detail = traceback.format_exc()
+        (page.report / "execution_error.txt").write_text(detail, encoding="utf-8")
+        page.capture_error("lifecycle", error, detail)
+        page.check("Lifecycle completed", True, False)
 
     finally:
-        # No blind cleanup after errors.
-        # Retain owned record for investigation if execution stops.
-        blocked.extend([
-            (
-                "Search/Zone-Area grid filtering: "
-                "exact controls not supplied"
-            ),
-            (
-                "Exports: download controls/content "
-                "requirements not supplied"
-            ),
-            (
-                "Photo oversized/invalid/multiple/"
-                "replacement-byte checks: limits and "
-                "response rules not confirmed"
-            ),
-            (
-                "Portal duplicate Reference No rule "
-                "and cross-job isolation: not specified"
-            ),
-        ])
+        blocked.append(
+            "PDF all-record field comparison and "
+            "per-page header repetition remain pending; "
+            "current PDF checks cover totals, selected "
+            "header values and the owned item"
+        )
 
-        (page.report / "blocked_checks.json").write_text(
+        blocked.extend(
+            [
+                (
+                    "Photo oversized/invalid/multiple cases remain pending; "
+                    "handler allows JPEG/PNG/BMP/GIF and up to 5,000,000 bytes"
+                ),
+                (
+                    "Portal duplicate Reference No rule and "
+                    "cross-job isolation: not specified"
+                ),
+            ]
+        )
+
+        blocked.extend(page.extra_blocked)
+
+        (
+            page.report / "blocked_checks.json"
+        ).write_text(
             json.dumps(blocked, indent=2),
             encoding="utf-8",
         )
