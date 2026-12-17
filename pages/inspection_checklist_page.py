@@ -5,7 +5,11 @@ from collections import Counter
 from pathlib import Path
 from uuid import uuid4
 
-from selenium.common.exceptions import StaleElementReferenceException
+from selenium.common.exceptions import (
+    NoSuchWindowException,
+    StaleElementReferenceException,
+    TimeoutException,
+)
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import Select, WebDriverWait
@@ -149,27 +153,41 @@ class InspectionChecklistPage(ItemInventoryPage):
 
                 self.click(view_css)
 
-                def rig_ready(_):
-                    handles = self.driver.window_handles
-
-                    candidates = [
-                        handle
-                        for handle in handles
-                        if handle not in before
+                # The rig opens in a new tab. Switch to it once and wait
+                # there (switching every poll made the tabs flicker and
+                # crashed when a tab closed).
+                def rig_tab(driver):
+                    new = [
+                        h for h in driver.window_handles
+                        if h not in before
                     ]
+                    return new[-1] if new else False
 
-                    if original in handles:
-                        candidates.append(original)
+                try:
+                    handle = WebDriverWait(
+                        self.driver, 15, poll_frequency=0.5
+                    ).until(rig_tab)
+                except TimeoutException:
+                    handle = original  # opened in the same tab
 
-                    for handle in candidates:
-                        self.driver.switch_to.window(
-                            handle
-                        )
+                self.driver.switch_to.window(handle)
 
-                        if expected_rig_visible():
-                            return True
-
-                    return False
+                def rig_ready(_):
+                    nonlocal handle
+                    try:
+                        if self.driver.current_window_handle != handle:
+                            self.driver.switch_to.window(handle)
+                        return expected_rig_visible()
+                    except StaleElementReferenceException:
+                        return False
+                    except NoSuchWindowException:
+                        # That tab closed: carry on in the newest open tab.
+                        handles = self.driver.window_handles
+                        if not handles:
+                            raise
+                        handle = handles[-1]
+                        self.driver.switch_to.window(handle)
+                        return False
 
                 wait.until(
                     rig_ready,
