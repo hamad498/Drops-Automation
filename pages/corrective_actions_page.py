@@ -21,9 +21,11 @@ from datetime import date, timedelta
 from pathlib import Path
 from uuid import uuid4
 
+from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
-from selenium.webdriver.support.ui import Select
+from selenium.common.exceptions import TimeoutException
+from selenium.webdriver.support.ui import Select, WebDriverWait
 
 from pages.inventory_extensions import InventoryExtensions
 
@@ -166,6 +168,21 @@ class CorrectiveActionsPage(InspectionChecklistPage):
                  "column, Job No in the header)",
         "CA-08": "Pending export files are named 'Client Close Out "
                  "CorrectiveActions'",
+        "CA-09": "CA Dashboard: 'Corrective Actions by Status' Close Out bar "
+                 "also counts Client Close out records",
+    }
+
+    # ================= Corrective Actions Dashboard =================
+    CA_DASHBOARD_MENU = "a[ng-click='LoadCADashboard()']"
+    CHART_TABLE = (
+        "[aria-label='A tabular representation of the data in the chart.'] table"
+    )
+    DASHBOARD_CARDS = {
+        "all": "ALL CORRECTIVE ACTIONS",
+        "open": "OPEN FINDINGS",
+        "close": "CLOSE OUT FINDINGS",
+        "areas": "AREAS",
+        "status": "CORRECTIVE ACTIONS BY STATUS",
     }
 
     # ================= Pending: Approve / Decline =================
@@ -182,6 +199,7 @@ class CorrectiveActionsPage(InspectionChecklistPage):
 
     PENDING_PDF_TITLE = "Pending Corrective Actions Report"
     CLOSE_PDF_TITLE = "Close Corrective Actions Report"
+    CLIENT_PDF_TITLE = "Client Close Out CorrectiveActions Report"
     NO_IMAGE = "noimagefound"   # placeholder image of records without a photo
     PENDING_PDF_HEADERS = [
         "Before Image", "Item Type", "Location", "Item Ref ID / Drawing No.",
@@ -652,6 +670,227 @@ class CorrectiveActionsPage(InspectionChecklistPage):
                   f"(not failures) -> {path}")
             for bug in sorted({b['bug'] for b in self.known_bugs}):
                 print(f"  {bug}: {self.KNOWN_BUGS[bug]}")
+
+    # =====================================================================
+    # Corrective Actions Dashboard (Google Charts)
+    # =====================================================================
+    def register_available(self, register):
+        """A register link only exists while it has records (ng-if)."""
+        try:
+            self.expand_menu("Open")
+        except Exception:
+            return False
+        return bool(self.visible(self.register_css(register)))
+
+    def open_ca_dashboard(self, enter_rig=True):
+        if enter_rig:
+            self.open_checklist()
+        self.expand_menu("Open")   # opens the Corrective Actions submenu
+        mark = self.request_mark()
+        self.click(self.CA_DASHBOARD_MENU)
+        self.wait_action(mark)
+        self.register = None
+        # Google Charts draw after the data arrives: wait for every card's
+        # hidden data table.
+        self.wait.until(
+            lambda _: all(self.chart_table(t) is not None
+                          for t in self.DASHBOARD_CARDS.values()),
+            message="CA Dashboard charts did not load",
+        )
+
+    def chart_table(self, title):
+        """Hidden data table of the chart under a card title:
+        {'headers': [...], 'rows': [[...], ...]} or None."""
+        return self.driver.execute_script(
+            """
+            const want = arguments[0].toLowerCase(), css = arguments[1];
+            const t = e => e.textContent.replace(/\\s+/g, ' ').trim();
+            const shown = e => e.getClientRects().length > 0;
+            const heads = Array.from(document.querySelectorAll('body *')).filter(
+                e => shown(e) && e.children.length === 0
+                     && t(e).toLowerCase() === want);
+            for (const head of heads) {
+              let box = head;
+              for (let i = 0; i < 6 && box; i++) {
+                box = box.parentElement;
+                const table = box && box.querySelector(css);
+                if (table) {
+                  return {
+                    headers: Array.from(table.querySelectorAll('thead th')).map(t),
+                    rows: Array.from(table.querySelectorAll('tbody tr')).map(
+                        tr => Array.from(tr.querySelectorAll('td')).map(t)),
+                  };
+                }
+              }
+            }
+            return null;
+            """,
+            title, self.CHART_TABLE,
+        )
+
+    @staticmethod
+    def to_number(text):
+        try:
+            value = float(str(text).replace(",", ""))
+        except ValueError:
+            return 0
+        return int(value) if value.is_integer() else value
+
+    def chart_counts(self, key):
+        """Single-series chart -> {label: number}."""
+        table = self.chart_table(self.DASHBOARD_CARDS[key]) or {"rows": []}
+        return {
+            clean(row[0]): self.to_number(row[1])
+            for row in table["rows"] if len(row) >= 2
+        }
+
+    def chart_series_totals(self, key):
+        """Multi-series chart (Areas) -> {series: total over all bars}."""
+        table = self.chart_table(self.DASHBOARD_CARDS[key]) or {
+            "headers": [], "rows": []}
+        totals = {}
+        for row in table["rows"]:
+            for header, cell in zip(table["headers"][1:], row[1:]):
+                totals[clean(header)] = (
+                    totals.get(clean(header), 0) + self.to_number(cell))
+        return totals
+
+    # ---------------- chart marks: hover (tooltip) and click ----------------
+    # JS that finds the chart box of a card title (same rule as chart_table).
+    CHART_BOX_JS = """
+        const want = arguments[0].toLowerCase(), css = arguments[1];
+        const t = e => e.textContent.replace(/\\s+/g, ' ').trim();
+        const shown = e => e.getClientRects().length > 0;
+        let box = null;
+        for (const head of Array.from(document.querySelectorAll('body *'))) {
+          if (!shown(head) || head.children.length
+              || t(head).toLowerCase() !== want) continue;
+          let up = head;
+          for (let i = 0; i < 6 && up && !box; i++) {
+            up = up.parentElement;
+            if (up && up.querySelector(css) && up.querySelector('svg')) box = up;
+          }
+          if (box) break;
+        }
+    """
+    CHART_POPUP = (
+        ".modal.in, .modal.show, .modal[style*='display: block'], "
+        ".sweet-alert.visible"
+    )
+
+    def chart_marks(self, title):
+        """Data marks (bars / pie slices) of a card's chart, in DOM order."""
+        return self.driver.execute_script(self.CHART_BOX_JS + """
+            if (!box) return [];
+            const svg = box.querySelector('svg');
+            const bad = ['', 'none', '#ffffff', '#fff', 'white', 'transparent'];
+            return Array.from(svg.querySelectorAll('rect, path, circle')).filter(e => {
+              const fill = (e.getAttribute('fill') || '').toLowerCase();
+              if (bad.includes(fill) || fill.startsWith('url')) return false;
+              if (e.getAttribute('fill-opacity') === '0') return false;
+              const r = e.getBoundingClientRect();
+              if (r.width < 3 || r.height < 1.5) return false;   // gridlines
+              if (e.tagName !== 'path' && r.width <= 16 && r.height <= 16)
+                return false;                                     // legend keys
+              if (e.tagName === 'circle' && r.width < 40) return false;
+              return true;
+            });
+        """, title, self.CHART_TABLE)
+
+    def chart_texts(self, title):
+        return self.driver.execute_script(self.CHART_BOX_JS + """
+            if (!box) return [];
+            return Array.from(box.querySelectorAll('svg text')).map(
+                e => e.textContent.trim()).filter(Boolean);
+        """, title, self.CHART_TABLE)
+
+    def mark_size(self, mark):
+        rect = self.driver.execute_script(
+            "const r = arguments[0].getBoundingClientRect();"
+            "return {tag: arguments[0].tagName.toLowerCase(),"
+            " width: r.width, height: r.height,"
+            " fill: arguments[0].getAttribute('fill')};", mark)
+        return rect
+
+    def hover_mark(self, title, mark):
+        """Hover a bar/slice; returns the tooltip text that appeared."""
+        before = self.chart_texts(title)
+        ActionChains(self.driver).move_to_element(mark).pause(0.6).perform()
+        html_tip = [clean(e.text) for e in self.driver.find_elements(
+            By.CSS_SELECTOR, ".google-visualization-tooltip") if e.is_displayed()]
+        if html_tip:
+            return " ".join(html_tip)
+        after = self.chart_texts(title)
+        rest = list(before)
+        new = []
+        for text in after:
+            if text in rest:
+                rest.remove(text)
+            else:
+                new.append(text)
+        return clean(" ".join(new))
+
+    def dashboard_state(self):
+        return {
+            "url": self.driver.current_url,
+            "windows": len(self.driver.window_handles),
+            "popup": bool(self.visible(self.CHART_POPUP)),
+            "grid": bool(self.visible(self.CA_ROWS)),
+            "dashboard": self.chart_table(self.DASHBOARD_CARDS["all"]) is not None,
+        }
+
+    def click_mark(self, mark, wait=5):
+        """Click a bar/slice and report what the app did:
+        'register' (grid opened), 'popup', 'window' (new tab) or 'none'."""
+        before = self.dashboard_state()
+        ActionChains(self.driver).move_to_element(mark).pause(0.2).click().perform()
+
+        def changed(_):
+            now = self.dashboard_state()
+            if now["windows"] > before["windows"]:
+                return "window"
+            if now["popup"] and not before["popup"]:
+                return "popup"
+            if now["grid"] and not now["dashboard"]:
+                return "register"
+            if now["url"] != before["url"]:
+                return "url"
+            return False
+
+        try:
+            return WebDriverWait(self.driver, wait, poll_frequency=0.3).until(changed)
+        except TimeoutException:
+            return "none"
+
+    def close_chart_popup(self):
+        """Close a modal / SweetAlert opened from a chart click."""
+        if self.visible(self.ALERT_CONFIRM):
+            self.alert_answer(confirm=True)
+            return
+        for css in (".modal.in .close, .modal.show .close, "
+                    ".modal[style*='display: block'] .close",
+                    ".modal.in [data-dismiss='modal'], "
+                    ".modal.show [data-dismiss='modal']"):
+            for button in self.visible(css):
+                if self.click_element(button):
+                    break
+        if self.visible(self.CHART_POPUP):
+            self.driver.find_element(By.TAG_NAME, "body").send_keys(Keys.ESCAPE)
+        self.wait.until(lambda _: not self.visible(self.CHART_POPUP),
+                        message="Chart popup did not close")
+
+    def popup_rows(self):
+        """Table rows shown inside an open chart popup (text cells)."""
+        return self.driver.execute_script("""
+            const t = e => e.textContent.replace(/\\s+/g, ' ').trim();
+            const pop = Array.from(document.querySelectorAll(arguments[0]))
+                .find(e => e.getClientRects().length > 0);
+            if (!pop) return [];
+            return Array.from(pop.querySelectorAll('tbody tr'))
+                .filter(tr => tr.getClientRects().length > 0)
+                .map(tr => Array.from(tr.querySelectorAll('td')).map(t))
+                .filter(cells => cells.length > 1);
+        """, self.CHART_POPUP)
 
     # =====================================================================
     # Pending: Approve / Decline / Cancel and Delete Record
